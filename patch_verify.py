@@ -1,0 +1,10 @@
+import pathlib, re
+p = pathlib.Path(r'C:\Users\john\Documents\ClaudeUSEpc\ava\src\ui\static\index.html')
+src = p.read_text(encoding='utf-8')
+tabs = re.findall(r"showTab\('(\w+)'\)", src)
+print('Tab buttons:', tabs)
+names = re.search(r"const names = \[([^\]]+)\]", src)
+print('Names array:', names.group(1) if names else 'NOT FOUND')
+print('Memory panel exists:', 'panel-memory' in src)
+print('TTL dispatch case:', 'ttl_candidates' in src)
+print('renderMemoryCards fn:', 'renderMemoryCards' in src)

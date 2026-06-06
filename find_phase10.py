@@ -1,0 +1,5 @@
+f = open('PROJECT_PLAN.md', encoding='utf-8')
+c = f.read()
+f.close()
+idx = c.find('## Phase 10')
+print(c[idx:idx+4000])

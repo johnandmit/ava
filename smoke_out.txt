@@ -1,0 +1,55 @@
+
+==================================================
+  AVA SMOKE TEST
+==================================================
+
+[ IMPORTS ]
+  PASS  all core imports
+
+[ STORES ]
+  PASS  EventBus, StateStore, TaskRegistry, RoutingMemory all boot
+
+[ ROUTER ]
+  PASS  IntentRouter constructed
+  PASS  P0 → INTERRUPT
+  PASS  P4 → DISCARD
+  PASS  USER_TEXT + INSTANT → ANSWER_NOW
+  PASS  USER_TEXT + QUICK → WAIT_FOR_RESULT
+  PASS  USER_TEXT + MODERATE → ACKNOWLEDGE_AND_WORK
+  PASS  SYSTEM P1, user idle → INTERRUPT
+  PASS  SYSTEM P2, user idle → QUEUE
+  PASS  classify_duration: 'research competitors' → MODERATE
+  PASS  classify_duration: 'find a restaurant' → QUICK
+  PASS  classify_duration: 'hello' → INSTANT
+
+[ MOCK LLM ]
+[MockLLM] Active — no API calls will be made.
+  PASS  generate() returns non-empty string
+  PASS  chat() returns reply + 2-turn history
+  PASS  chat() second turn appends correctly (history len=4)
+
+[ EVENT BUS ]
+  PASS  publish() returns event id
+  PASS  published event appears in get_pending()
+  PASS  mark_consumed(): removed from pending, visible in history as CONSUMED
+  PASS  archive(): visible in history as ARCHIVED
+
+[ FULL TURN — 'what time is it' ]
+  PASS  classify→route(ANSWER_NOW)→publish→chat→archive: complete
+
+[ TASK REGISTRY ]
+[TaskRegistry] + research competitors  (04de4425)
+  PASS  register() creates RUNNING task
+  PASS  get_active() returns registered task
+[TaskRegistry] ✓ research competitors
+  PASS  complete() removes from active
+
+[ ROUTING MEMORY ]
+  PASS  set/get works
+  PASS  clear() removes key
+  PASS  all() returns all entries
+
+==================================================
+  27/27 passed
+==================================================
+

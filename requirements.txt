@@ -1,0 +1,12 @@
+google-genai>=1.0.0
+python-dotenv>=1.0.0
+fastapi>=0.100.0
+uvicorn[standard]>=0.20.0
+
+# Vision layer (Phase 6) — screen capture + image analysis
+mss>=9.0.0
+Pillow>=10.0.0
+
+# Hands layer (Phase 7) — keyboard/mouse control + window management
+pyautogui>=0.9.54
+pygetwindow>=0.0.9
