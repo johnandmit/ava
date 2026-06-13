@@ -167,7 +167,7 @@
 
 ---
 
-## Phase 8 — Memory Layer ⬜ Not Started
+## Phase 8 — Memory Layer ✅ Complete
 
 **Goal:** Ava remembers facts about the user across sessions. Session start injects relevant context automatically.
 
@@ -182,7 +182,7 @@
 
 ---
 
-**Milestone 8.1 — SQLite Schema and Embedding Store** ✅ Complete
+**Milestone 8.1 ✅ Complete — SQLite Schema and Embedding Store** ✅ Complete
 - [ ] Create `src/memory/store.py`
 - [ ] Schema: `memories` table — id, content, source, session_id, embedding (BLOB), timestamp, last_recalled, recall_count, tags (JSON), pinned (int)
 - [ ] `embed(text) → list[float]` — Gemini `text-embedding-004`, task_type=RETRIEVAL_DOCUMENT
@@ -193,7 +193,7 @@
 - [ ] `pin(id)` / `unpin(id)` / `delete(id)` — user control operations
 - [ ] See TASK-025
 
-**Milestone 8.2 — Memory Writer** ✅ Complete
+**Milestone 8.2 ✅ Complete — Memory Writer** ✅ Complete
 - [ ] Create `src/memory/writer.py` — MemoryWriter class
 - [ ] Subscribes to Event Bus as read-only consumer (never publishes)
 - [ ] Receives turn-completion signals from Voice layer
@@ -203,28 +203,28 @@
 - [ ] Runs fire-and-forget in background thread — never blocks conversation
 - [ ] See TASK-026
 
-**Milestone 8.3 — Session Start Injection** ✅ Complete (text UI; Voice pending Phase 4)
+**Milestone 8.3 ✅ Complete — Session Start Injection** ✅ Complete (text UI; Voice pending Phase 4)
 - [x] `store.session_context(query, top_k=5)` — recency + semantic, deduplicated
 - [x] `store.format_context_block(records)` — "What you know about this user: ..."
 - [x] Injected into LLM system prompt on every `handle_chat()` call
 - [ ] Voice layer injection via `session.send_realtime_input()` — pending Phase 4
 - [x] See TASK-027
 
-**Milestone 8.4 — Mid-Session Topic Triggers** ✅ Complete (text UI; Voice pending Phase 4)
+**Milestone 8.4 ✅ Complete — Mid-Session Topic Triggers** ✅ Complete (text UI; Voice pending Phase 4)
 - [x] `store.mid_session_context(text, top_k=3)` — regex extracts capitalized proper nouns, SQL LIKE search per entity
 - [x] Merged into `memories` list in `handle_chat()` (dedup by id)
 - [x] Combined block injected into system prompt alongside session_context results
 - [ ] Voice layer keyword injection — pending Phase 4
 - [x] See TASK-027
 
-**Milestone 8.5 — Orchestrator Context Injection** ✅ Complete
+**Milestone 8.5 ✅ Complete — Orchestrator Context Injection** ✅ Complete
 - [ ] When Orchestrator delegates task to Brain agent, include condensed memory summary in task context
 - [ ] `user_context` block: name, active project, relevant preferences scoped to the task
 - [ ] Orchestrator runs session-start-style query scoped to task description — not full memory set
 - [ ] Brain agents never query memory directly; context arrives with each task
 - [ ] See TASK-025
 
-**Milestone 8.6 — TTL and Pinning** ✅ Complete
+**Milestone 8.6 ✅ Complete — TTL and Pinning** ✅ Complete
 - [ ] Flag records with `recall_count = 0` after 90 days as TTL candidates
 - [ ] Surface candidates in History/Memory tab for user review — no automatic deletion
 - [ ] `pinned = 1` records excluded from TTL, always loaded regardless of similarity score

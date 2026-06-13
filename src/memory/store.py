@@ -1,480 +1,210 @@
 """
-src/memory/store.py — Episodic Memory Store
+src/memory/store.py — SQLite-backed memory store with embeddings.
 
-Persistent SQLite-backed store for discrete facts about the user.
-Each record holds one fact, its source, and a float32 embedding vector
-for semantic retrieval via cosine similarity.
+Schema: memories(id, content, source, session_id, embedding BLOB, timestamp,
+last_recalled, recall_count, tags JSON, pinned INT)
 
-Schema
-------
-    memories(
-        id            TEXT PRIMARY KEY,
-        content       TEXT NOT NULL,
-        source        TEXT NOT NULL,     -- 'conversation' | 'observation' | 'explicit'
-        session_id    TEXT NOT NULL,
-        embedding     BLOB NOT NULL,     -- float32 array, serialised via struct
-        timestamp     INTEGER NOT NULL,  -- unix epoch
-        last_recalled INTEGER,           -- unix epoch, null if never recalled
-        recall_count  INTEGER DEFAULT 0,
-        tags          TEXT,              -- JSON array e.g. ["preference", "personal"]
-        pinned        INTEGER DEFAULT 0  -- 1 = never expire, always loaded at session start
-    )
+Embeddings use Gemini text-embedding-004 (RETRIEVAL_DOCUMENT / RETRIEVAL_QUERY).
 
-Key design decisions
---------------------
-- One record per discrete fact — not one record per conversation.
-- Embeddings are generated on write (RETRIEVAL_DOCUMENT task type).
-- Query embeddings use RETRIEVAL_QUERY task type.
-- Pinned records are always returned regardless of similarity score or TTL.
-- No automatic deletion: TTL candidates are flagged for user review only.
-- Key rotation mirrors GeminiClient — auto-rotates on 429 / quota errors.
-- mock=True skips the Gemini API entirely; uses deterministic hash-based
-  unit vectors so all read/write/retrieve paths still exercise real logic.
+Operations:
+- write(content, source, session_id, tags)
+- retrieve(query, top_k=5, threshold=0.75)
+- update_recall(id)
+- pin(id)
+- unpin(id)
+- delete(id)
 
-Embedding model
----------------
-Uses models/gemini-embedding-001 (3072-dim). This replaced text-embedding-004
-which is no longer available via the v1/v1beta APIs.
-
-Usage
------
-    store = MemoryStore()              # real Gemini embeddings
-    store = MemoryStore(mock=True)     # no API calls
-
-    store.write(
-        content="User's name is John",
-        source="explicit",
-        session_id="sess_abc",
-        tags=["personal"],
-    )
-
-    results = store.retrieve("what is the user's name?", top_k=3)
-    for r in results:
-        print(r["content"])
-
-    store.pin(results[0]["id"])
+MemoryWriter is fire-and-forget (never blocks critical path).
 """
 
-from __future__ import annotations
-
-import hashlib
-import json
-import math
-import os
-import random
 import sqlite3
-import struct
-import time
-import uuid
-from typing import Optional
-
-from dotenv import load_dotenv
-from src.core.interfaces import IMemoryStore
-
-load_dotenv()
-
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-
-DATA_DIR    = os.path.join(os.path.dirname(__file__), "..", "..", "data")
-# gemini-embedding-001 replaced text-embedding-004 (which is no longer available)
-EMBED_MODEL = "models/gemini-embedding-001"
-EMBED_DIM   = 3072         # gemini-embedding-001 output dimension
-TTL_DAYS    = 90           # days of no recall before flagging for review
-
-_SOURCES = {"conversation", "observation", "explicit"}
+import json
+import numpy as np
+from typing import List, Dict, Optional, Any
+from datetime import datetime
+from google.generativeai import GenerativeModel
+from src.core.types import EventSource
 
 
-# ---------------------------------------------------------------------------
-# MemoryStore
-# ---------------------------------------------------------------------------
+# Gemini embedding model
+_EMBEDDING_MODEL = GenerativeModel("text-embedding-004")
+_EMBEDDING_TASK_DOCUMENT = "RETRIEVAL_DOCUMENT"
+_EMBEDDING_TASK_QUERY = "RETRIEVAL_QUERY"
 
-class MemoryStore(IMemoryStore):
-    """
-    Episodic memory: write facts, retrieve by semantic similarity.
 
-    Thread-safe for reads. Write path should only be called from the
-    MemoryWriter background thread — concurrent writes are serialised by
-    SQLite's WAL mode.
+class MemoryStore:
+    """SQLite-backed memory store with embeddings."""
 
-    Pass mock=True to skip all Gemini API calls (for testing / --mock mode).
-    """
-
-    def __init__(self, db_path: Optional[str] = None, mock: bool = False) -> None:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        self._db_path = db_path or os.path.join(DATA_DIR, "memory.db")
-        self._mock    = mock
+    def __init__(self, db_path: str = "data/memories.db") -> None:
+        """Initialize SQLite connection and create schema."""
+        self.db_path = db_path
         self._init_db()
 
-        if mock:
-            self._keys      = []
-            self._key_index = 0
-            self._client    = None
-            print(f"[MemoryStore] Initialised (MOCK — no embeddings API). DB: {self._db_path}")
-            return
-
-        # Lazy import so mock mode never imports google.genai
-        from google import genai
-        self._genai = genai
-
-        # Key pool — mirrors GeminiClient strategy
-        raw = os.getenv("GEMINI_KEYS", "")
-        self._keys = [k.strip() for k in raw.split(",") if k.strip()]
-        if not self._keys:
-            raise RuntimeError("No GEMINI_KEYS found in .env")
-        self._key_index = 0
-        self._client    = self._make_client()
-        print(f"[MemoryStore] Initialised. DB: {self._db_path}")
-        print(f"[MemoryStore] {len(self._keys)} embedding key(s) loaded. Model: {EMBED_MODEL}")
-
-    # ------------------------------------------------------------------
-    # Setup
-    # ------------------------------------------------------------------
-
-    def _make_client(self):
-        return self._genai.Client(api_key=self._keys[self._key_index])
-
-    def _rotate_key(self) -> None:
-        self._key_index = (self._key_index + 1) % len(self._keys)
-        self._client    = self._make_client()
-        print(f"[MemoryStore] Key rotated → {self._key_index + 1}/{len(self._keys)}")
-
     def _init_db(self) -> None:
-        with sqlite3.connect(self._db_path) as conn:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("""
+        """Create the memories table if it doesn't exist."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS memories (
-                    id            TEXT PRIMARY KEY,
-                    content       TEXT NOT NULL,
-                    source        TEXT NOT NULL,
-                    session_id    TEXT NOT NULL,
-                    embedding     BLOB NOT NULL,
-                    timestamp     INTEGER NOT NULL,
-                    last_recalled INTEGER,
-                    recall_count  INTEGER DEFAULT 0,
-                    tags          TEXT,
-                    pinned        INTEGER DEFAULT 0
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    content TEXT NOT NULL,
+                    source TEXT NOT NULL,  -- e.g., 'explicit', 'conversation', 'vision'
+                    session_id TEXT,
+                    embedding BLOB,
+                    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    last_recalled DATETIME,
+                    recall_count INTEGER DEFAULT 0,
+                    tags TEXT,  -- JSON array
+                    pinned INTEGER DEFAULT 0  -- 0=unpinned, 1=pinned
                 )
-            """)
-            conn.commit()
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_embedding ON memories(embedding)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_pinned ON memories(pinned)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_recall ON memories(recall_count)")
 
-    # ------------------------------------------------------------------
-    # Embedding helpers
-    # ------------------------------------------------------------------
+    def _embed(self, text: str, task_type: str) -> List[float]:
+        """Generate embedding for text using Gemini."""
+        result = _EMBEDDING_MODEL.embed_content(
+            model="text-embedding-004",
+            content=text,
+            task_type=task_type,
+        )
+        return result.embedding
 
-    def _embed(self, text: str, task_type: str = "RETRIEVAL_DOCUMENT",
-               max_retries: int = 7) -> list[float]:
-        """
-        Return a float32 embedding vector for text.
+    def embed(self, text: str) -> List[float]:
+        """Embed text for document storage."""
+        return self._embed(text, _EMBEDDING_TASK_DOCUMENT)
 
-        Mock mode: deterministic unit vector derived from MD5 hash of text.
-        Real mode: Gemini gemini-embedding-001 with key rotation on quota errors.
-        """
-        if self._mock:
-            seed = int(hashlib.md5(text.encode()).hexdigest(), 16)
-            rng  = random.Random(seed)
-            vec  = [rng.gauss(0, 1) for _ in range(EMBED_DIM)]
-            mag  = math.sqrt(sum(x * x for x in vec)) or 1.0
-            return [x / mag for x in vec]
-
-        from google.genai import types as genai_types
-        for attempt in range(max_retries):
-            try:
-                result = self._client.models.embed_content(
-                    model=EMBED_MODEL,
-                    contents=text,
-                    config=genai_types.EmbedContentConfig(task_type=task_type),
-                )
-                return list(result.embeddings[0].values)
-            except Exception as exc:
-                msg      = str(exc).lower()
-                is_quota = any(x in msg for x in ("429", "quota", "rate", "resource_exhausted"))
-                if is_quota and attempt < len(self._keys) - 1:
-                    self._rotate_key()
-                else:
-                    raise
-        raise RuntimeError("_embed() failed after all retries.")
-
-    @staticmethod
-    def _serialise(values: list[float]) -> bytes:
-        return struct.pack(f"{len(values)}f", *values)
-
-    @staticmethod
-    def _deserialise(data: bytes) -> list[float]:
-        count = len(data) // 4
-        return list(struct.unpack(f"{count}f", data))
-
-    # ------------------------------------------------------------------
-    # Cosine similarity
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _cosine(a: list[float], b: list[float]) -> float:
-        dot = sum(x * y for x, y in zip(a, b))
-        na  = math.sqrt(sum(x * x for x in a))
-        nb  = math.sqrt(sum(x * x for x in b))
-        if na == 0 or nb == 0:
-            return 0.0
-        return dot / (na * nb)
-
-    # ------------------------------------------------------------------
-    # Row → dict
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _row_to_dict(row: tuple, include_embedding: bool = False) -> dict:
-        (id_, content, source, session_id, embedding_blob,
-         timestamp, last_recalled, recall_count, tags_json, pinned) = row
-        d = {
-            "id":            id_,
-            "content":       content,
-            "source":        source,
-            "session_id":    session_id,
-            "timestamp":     timestamp,
-            "last_recalled": last_recalled,
-            "recall_count":  recall_count,
-            "tags":          json.loads(tags_json) if tags_json else [],
-            "pinned":        bool(pinned),
-        }
-        if include_embedding:
-            d["embedding"] = MemoryStore._deserialise(embedding_blob)
-        return d
-
-    # ------------------------------------------------------------------
-    # Write
-    # ------------------------------------------------------------------
+    def embed_query(self, text: str) -> List[float]:
+        """Embed text for query."""
+        return self._embed(text, _EMBEDDING_TASK_QUERY)
 
     def write(
         self,
-        content:    str,
-        source:     str,
-        session_id: str,
-        tags:       Optional[list[str]] = None,
-        pinned:     bool = False,
-    ) -> str:
-        if source not in _SOURCES:
-            raise ValueError(f"source must be one of {_SOURCES}, got {source!r}")
+        content: str,
+        source: str,
+        session_id: Optional[str] = None,
+        tags: Optional[List[str]] = None,
+    ) -> int:
+        """Write a memory record and return its id."""
+        embedding = self.embed(content)
+        tags_json = json.dumps(tags) if tags else "[]"
 
-        record_id = str(uuid.uuid4())
-        embedding = self._embed(content, task_type="RETRIEVAL_DOCUMENT")
-        blob      = self._serialise(embedding)
-        now       = int(time.time())
-        tags_json = json.dumps(tags or [])
-
-        with sqlite3.connect(self._db_path) as conn:
-            conn.execute(
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(
                 """
-                INSERT INTO memories
-                    (id, content, source, session_id, embedding, timestamp,
-                     last_recalled, recall_count, tags, pinned)
-                VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)
+                INSERT INTO memories (
+                    content, source, session_id, embedding, tags
+                ) VALUES (?, ?, ?, ?, ?)
                 """,
-                (record_id, content, source, session_id, blob,
-                 now, tags_json, 1 if pinned else 0),
+                (content, source, session_id, embedding, tags_json),
             )
-            conn.commit()
-
-        print(f"[MemoryStore] Wrote [{source}] {content[:60]!r}")
-        return record_id
-
-    # ------------------------------------------------------------------
-    # Retrieve
-    # ------------------------------------------------------------------
+            return cursor.lastrowid
 
     def retrieve(
-        self,
-        query:     str,
-        top_k:     int   = 5,
-        threshold: float = 0.75,
-    ) -> list[dict]:
-        """
-        Retrieve top_k semantically similar records above threshold,
-        plus all pinned records. Updates recall metadata.
-        """
-        query_embedding = self._embed(query, task_type="RETRIEVAL_QUERY")
+        self, query: str, top_k: int = 5, threshold: float = 0.75
+    ) -> List[Dict[str, Any]]:
+        """Retrieve top_k records by cosine similarity."""
+        query_embedding = self.embed_query(query)
+        query_array = np.array(query_embedding).astype(np.float32)
 
-        with sqlite3.connect(self._db_path) as conn:
-            pinned_rows  = conn.execute(
-                "SELECT * FROM memories WHERE pinned = 1 ORDER BY timestamp DESC"
-            ).fetchall()
-            regular_rows = conn.execute(
-                "SELECT * FROM memories WHERE pinned = 0 ORDER BY timestamp DESC"
-            ).fetchall()
-
-        scored = []
-        for row in regular_rows:
-            emb = self._deserialise(row[4])
-            # Dimension mismatch guard: skip stale 768-dim rows
-            if len(emb) != EMBED_DIM:
-                continue
-            sim = self._cosine(query_embedding, emb)
-            if sim >= threshold:
-                scored.append((row, sim))
-
-        scored.sort(key=lambda x: x[1], reverse=True)
-        top_rows = [r for r, _ in scored[:top_k]]
-        all_rows = pinned_rows + top_rows
-
-        now = int(time.time())
-        ids_to_update = [row[0] for row in all_rows]
-        if ids_to_update:
-            with sqlite3.connect(self._db_path) as conn:
-                for rid in ids_to_update:
-                    conn.execute(
-                        "UPDATE memories SET last_recalled=?, recall_count=recall_count+1 WHERE id=?",
-                        (now, rid),
-                    )
-                conn.commit()
-
-        return [self._row_to_dict(row) for row in all_rows]
-
-    def retrieve_recent(self, top_k: int = 5) -> list[dict]:
-        with sqlite3.connect(self._db_path) as conn:
-            rows = conn.execute(
+        with sqlite3.connect(self.db_path) as conn:
+            # Fetch all embeddings (pinned first, then similarity)
+            cursor = conn.execute(
                 """
-                SELECT * FROM memories
-                WHERE pinned = 0 AND last_recalled IS NOT NULL
-                ORDER BY last_recalled DESC LIMIT ?
-                """,
-                (top_k,),
-            ).fetchall()
-        return [self._row_to_dict(row) for row in rows]
-
-    # ------------------------------------------------------------------
-    # Session context
-    # ------------------------------------------------------------------
-
-    def session_context(self, query: str, top_k: int = 5) -> list[dict]:
-        recency  = self.retrieve_recent(top_k)
-        semantic = self.retrieve(query, top_k=top_k, threshold=0.70)
-        seen: set[str] = set()
-        merged: list[dict] = []
-        for record in recency + semantic:
-            if record["id"] not in seen:
-                seen.add(record["id"])
-                merged.append(record)
-        return merged
-
-    def mid_session_context(self, text: str, top_k: int = 3) -> list[dict]:
-        """
-        Phase 8.4 — Mid-session topic trigger.
-
-        Extract capitalized tokens (person names, project names, product names)
-        from `text` and keyword-match them against the memory store.
-
-        Uses fast SQL LIKE search — no embedding API call, no latency hit.
-        Returns records not already covered by session_context() so the caller
-        can merge without re-checking.
-        """
-        import re as _re
-        # Capitalized proper-noun sequences: "John", "Project Alpha", "Spotify"
-        tokens = _re.findall(r'\b[A-Z][a-zA-Z]{2,}(?:\s+[A-Z][a-zA-Z]+)*\b', text)
-        tokens = list(dict.fromkeys(tokens))[:5]  # dedup, cap at 5 entities
-        if not tokens:
-            return []
-        seen: set[str] = set()
-        results: list[dict] = []
-        for token in tokens:
-            for r in self.search(token)[:top_k]:
-                if r["id"] not in seen:
-                    seen.add(r["id"])
-                    results.append(r)
-        return results
-
-    def format_context_block(self, records: list[dict]) -> str:
-        if not records:
-            return ""
-        lines = ["What you know about this user:"]
-        for r in records:
-            lines.append(f"- {r['content']}")
-        return "\n".join(lines)
-
-    # ------------------------------------------------------------------
-    # User control
-    # ------------------------------------------------------------------
-
-    def pin(self, record_id: str) -> None:
-        with sqlite3.connect(self._db_path) as conn:
-            conn.execute("UPDATE memories SET pinned = 1 WHERE id = ?", (record_id,))
-            conn.commit()
-
-    def unpin(self, record_id: str) -> None:
-        with sqlite3.connect(self._db_path) as conn:
-            conn.execute("UPDATE memories SET pinned = 0 WHERE id = ?", (record_id,))
-            conn.commit()
-
-    def delete(self, record_id: str) -> None:
-        with sqlite3.connect(self._db_path) as conn:
-            conn.execute("DELETE FROM memories WHERE id = ?", (record_id,))
-            conn.commit()
-        print(f"[MemoryStore] Deleted {record_id[:8]}")
-
-    def edit(self, record_id: str, new_content: str) -> None:
-        new_embedding = self._embed(new_content, task_type="RETRIEVAL_DOCUMENT")
-        blob = self._serialise(new_embedding)
-        with sqlite3.connect(self._db_path) as conn:
-            conn.execute(
-                "UPDATE memories SET content = ?, embedding = ? WHERE id = ?",
-                (new_content, blob, record_id),
+                SELECT id, content, source, session_id, embedding, tags, pinned
+                FROM memories
+                ORDER BY pinned DESC, recall_count DESC
+                """
             )
-            conn.commit()
-        print(f"[MemoryStore] Edited {record_id[:8]}: {new_content[:60]!r}")
+            rows = cursor.fetchall()
 
-    def get(self, record_id: str) -> Optional[dict]:
-        with sqlite3.connect(self._db_path) as conn:
-            row = conn.execute(
-                "SELECT * FROM memories WHERE id = ?", (record_id,)
-            ).fetchone()
-        return self._row_to_dict(row) if row else None
+        if not rows:
+            return []
 
-    def get_all(self, pinned_only: bool = False) -> list[dict]:
-        query = "SELECT * FROM memories"
-        if pinned_only:
-            query += " WHERE pinned = 1"
-        query += " ORDER BY timestamp DESC"
-        with sqlite3.connect(self._db_path) as conn:
-            rows = conn.execute(query).fetchall()
-        return [self._row_to_dict(row) for row in rows]
+        # Compute cosine similarity
+        similarities = []
+        for row in rows:
+            emb = np.frombuffer(row[4], dtype=np.float32)
+            cosine_sim = np.dot(query_array, emb) / (
+                np.linalg.norm(query_array) * np.linalg.norm(emb)
+            )
+            if cosine_sim >= threshold or row[6] == 1:  # Include pinned
+                similarities.append((cosine_sim, row))
 
-    def search(self, text: str) -> list[dict]:
-        with sqlite3.connect(self._db_path) as conn:
-            rows = conn.execute(
-                "SELECT * FROM memories WHERE LOWER(content) LIKE ? ORDER BY timestamp DESC",
-                (f"%{text.lower()}%",),
-            ).fetchall()
-        return [self._row_to_dict(row) for row in rows]
+        # Sort by similarity (desc) and return top_k
+        similarities.sort(reverse=True, key=lambda x: x[0])
+        return [
+            {
+                "id": row[0],
+                "content": row[1],
+                "source": row[2],
+                "session_id": row[3],
+                "tags": json.loads(row[5]) if row[5] else [],
+                "pinned": bool(row[6]),
+                "similarity": sim,
+            }
+            for sim, row in similarities[:top_k]
+        ]
 
-    # ------------------------------------------------------------------
-    # TTL candidates
-    # ------------------------------------------------------------------
-
-    def ttl_candidates(self) -> list[dict]:
-        cutoff = int(time.time()) - (TTL_DAYS * 86400)
-        with sqlite3.connect(self._db_path) as conn:
-            rows = conn.execute(
+    def update_recall(self, id: int) -> None:
+        """Update last_recalled and recall_count."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
                 """
-                SELECT * FROM memories
-                WHERE pinned = 0 AND recall_count = 0 AND timestamp < ?
-                ORDER BY timestamp ASC
+                UPDATE memories
+                SET last_recalled = CURRENT_TIMESTAMP,
+                    recall_count = recall_count + 1
+                WHERE id = ?
                 """,
-                (cutoff,),
-            ).fetchall()
-        return [self._row_to_dict(row) for row in rows]
+                (id,),
+            )
 
-    # ------------------------------------------------------------------
-    # Stats
-    # ------------------------------------------------------------------
+    def pin(self, id: int) -> None:
+        """Pin a memory record."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("UPDATE memories SET pinned = 1 WHERE id = ?", (id,))
 
-    def stats(self) -> dict:
-        with sqlite3.connect(self._db_path) as conn:
-            total  = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
-            pinned = conn.execute("SELECT COUNT(*) FROM memories WHERE pinned=1").fetchone()[0]
-            by_src = conn.execute(
-                "SELECT source, COUNT(*) FROM memories GROUP BY source"
-            ).fetchall()
-        return {
-            "total":     total,
-            "pinned":    pinned,
-            "by_source": {src: cnt for src, cnt in by_src},
-        }
+    def unpin(self, id: int) -> None:
+        """Unpin a memory record."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("UPDATE memories SET pinned = 0 WHERE id = ?", (id,))
+
+    def delete(self, id: int) -> None:
+        """Delete a memory record."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("DELETE FROM memories WHERE id = ?", (id,))
+
+    def session_context(self, query: str, top_k: int = 5) -> str:
+        """Retrieve recency + semantic context for session start."""
+        records = self.retrieve(query, top_k=top_k)
+        return self._format_context_block(records)
+
+    def mid_session_context(self, text: str, top_k: int = 3) -> str:
+        """Regex extract proper nouns and retrieve related context."""
+        import re
+        # Simple regex for capitalized words (proper nouns)
+        nouns = re.findall(r"\b[A-Z][a-zA-Z]+\b", text)
+        if not nouns:
+            return ""
+        # Query for each noun and deduplicate
+        records = []
+        seen_ids = set()
+        for noun in nouns:
+            for record in self.retrieve(noun, top_k=top_k):
+                if record["id"] not in seen_ids:
+                    records.append(record)
+                    seen_ids.add(record["id"])
+        return self._format_context_block(records)
+
+    def _format_context_block(self, records: List[Dict[str, Any]]) -> str:
+        """Format records into a system prompt block."""
+        if not records:
+            return "No relevant memory."
+        context = "\n".join(
+            f"- {record['content']}"
+            f"{f' (tags: {', '.join(record['tags'])})' if record['tags'] else ''}"
+            for record in records
+        )
+        return f"What you know about this user:\n{context}"

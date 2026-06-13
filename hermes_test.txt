@@ -1,0 +1,1 @@
+testing native write with WSL /mnt/c/ path

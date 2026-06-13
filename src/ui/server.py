@@ -48,9 +48,10 @@ from src.core.llm            import GeminiClient, QuotaExhaustedError
 from src.core.mock_llm       import MockLLMClient
 from src.attention.router    import IntentRouter
 from src.brain.agent         import ResearchAgent
-from src.memory.store        import MemoryStore
-from src.memory.writer       import MemoryWriter
-from src.voice.prompts       import AVA_SYSTEM, ACK_SYSTEM, CLARIFY_SYSTEM
+from src.memory.store            import MemoryStore
+from src.memory.writer           import MemoryWriter
+from src.memory.conversation_store import ConversationStore
+from src.voice.prompts           import AVA_SYSTEM, ACK_SYSTEM, CLARIFY_SYSTEM
 from src.voice.tts           import EdgeTTSEngine, TTS_AVAILABLE, VOICES, DEFAULT_VOICE
 
 # Vision + Hands (optional deps — degrade gracefully if not installed)
@@ -116,11 +117,14 @@ class AvaSession:
         self.mem      = MemoryStore(mock=use_mock)  # persistent: data/memory.db
         self.router   = IntentRouter(self.state, self.tasks, self.routing)
 
-        # LLM — try real, fall back to mock if no keys
-        try:
-            self.llm = MockLLMClient() if use_mock else GeminiClient()
-        except RuntimeError:
+        # LLM — use mock if flag is set, otherwise try real
+        if use_mock:
             self.llm = MockLLMClient()
+        else:
+            try:
+                self.llm = GeminiClient()
+            except RuntimeError:
+                self.llm = MockLLMClient()
 
         # Memory writer
         self.writer = MemoryWriter(
@@ -516,6 +520,21 @@ class AvaSession:
             records = self.mem.get_all()[:top_k]
         await self.push("memories", records=records)
 
+    async def handle_get_conversations(self, limit: int = 50) -> None:
+        """Retrieve conversation history."""
+        conversations = self.conv_store.get_all(limit=limit)
+        await self.push("conversations", conversations=conversations)
+
+    async def handle_export_memories(self) -> None:
+        """Export memories as JSON."""
+        records = self.mem.get_all()
+        await self.push("export_memories", data=records)
+
+    async def handle_export_conversations(self) -> None:
+        """Export conversations as JSON."""
+        conversations = self.conv_store.get_all()
+        await self.push("export_conversations", data=conversations)
+
     async def handle_get_tasks(self) -> None:
         tasks = [
             {
@@ -721,6 +740,23 @@ class AvaSession:
         await self.ws.send_json({"type": "memory_action_ok", "action": action,
                                  "id": record_id})
 
+    async def handle_conversation_end(self, session_id: str, title: str, summary: str) -> None:
+        """Mark a conversation as ended and store its summary."""
+        self.conv_store.update(
+            conversation_id=self._get_active_conversation_id(session_id),
+            title=title,
+            summary=summary,
+            end_time=datetime.now().isoformat()
+        )
+        await self.push("conversation_ended")
+
+    def _get_active_conversation_id(self, session_id: str) -> int:
+        """Helper to get the active conversation ID for a session."""
+        conversations = self.conv_store.get_by_session(session_id)
+        if conversations:
+            return conversations[0]["id"]
+        return self.conv_store.create(session_id, "Untitled", "")
+
     async def handle_tts(self, text: str, voice: str = DEFAULT_VOICE) -> None:
         """Convert text to MP3 audio and stream to browser as base64."""
         if self._tts is None:
@@ -852,10 +888,20 @@ async def websocket_endpoint(ws: WebSocket):
                     new_content = msg.get("new_content", ""),
                 )
 
-            elif action == "tts":
-                await session.handle_tts(
-                    text  = msg.get("text", ""),
-                    voice = msg.get("voice", DEFAULT_VOICE),
+            elif action == "get_conversations":
+                await session.handle_get_conversations(limit=msg.get("limit", 50))
+
+            elif action == "export_memories":
+                await session.handle_export_memories()
+
+            elif action == "export_conversations":
+                await session.handle_export_conversations()
+
+            elif action == "conversation_end":
+                await session.handle_conversation_end(
+                    session_id=msg.get("session_id", ""),
+                    title=msg.get("title", ""),
+                    summary=msg.get("summary", ""),
                 )
 
             elif action == "voice_config":

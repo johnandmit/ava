@@ -1,67 +1,47 @@
-"""
-src/voice/stt.py — Speech-to-Text Engine (Phase 4)
-
-Primary STT: Browser Web Speech API (client-side, zero server dependencies).
-  - The browser captures mic audio, transcribes locally, sends the final
-    transcript to the server via WebSocket as {action:"chat", text:"...", source:"voice"}.
-  - Works in Chrome/Edge. Firefox/Safari have limited support.
-
-Optional STT: OpenAI Whisper (server-side, offline, private).
-  - Install: pip install openai-whisper
-  - Browser sends raw audio bytes via WebSocket;
-    server transcribes and proceeds as normal.
-  - Not yet wired into server.py (Phase 4 stretch goal).
-"""
-from __future__ import annotations
-
+import subprocess
 import os
-import tempfile
+from typing import Optional
 
-try:
-    import whisper as _whisper
-    _WHISPER_AVAILABLE = True
-except ImportError:
-    _WHISPER_AVAILABLE = False
-
-STT_AVAILABLE = _WHISPER_AVAILABLE
-
-WHISPER_MODELS = ["tiny", "base", "small", "medium", "large"]
-DEFAULT_WHISPER_MODEL = "base"
-
+STT_AVAILABLE = False
 
 class WhisperSTT:
-    """
-    Local offline STT using OpenAI Whisper.
+    """Speech-to-Text using whisper.cpp."""
 
-    Install: pip install openai-whisper
-    The 'base' model is a good tradeoff of speed and accuracy (~145 MB).
-    """
+    def __init__(self, model_path: str = 'models/ggml-tiny.en.bin'):
+        """Initialize with path to whisper.cpp model."""
+        self.model_path = model_path
+        self.whisper_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../whisper.cpp'))
+        if not os.path.exists(self.whisper_dir):
+            print(f'WARNING: whisper.cpp directory not found at {self.whisper_dir}. STT may fail.')
 
-    def __init__(self, model: str = DEFAULT_WHISPER_MODEL) -> None:
-        if not _WHISPER_AVAILABLE:
-            raise RuntimeError(
-                "openai-whisper not installed. "
-                "Run: pip install openai-whisper\n"
-                "Browser Web Speech API is used instead — no install needed."
-            )
-        print(f"[WhisperSTT] Loading model '{model}'…")
-        self._model = _whisper.load_model(model)
-        print("[WhisperSTT] Ready.")
-
-    def transcribe(self, audio_path: str) -> str:
-        """Transcribe audio file (WAV / MP3 / FLAC / etc.) → text."""
-        result = self._model.transcribe(audio_path)
-        return (result.get("text") or "").strip()
-
-    def transcribe_bytes(self, audio_bytes: bytes, suffix: str = ".wav") -> str:
-        """Transcribe raw audio bytes (writes a temp file)."""
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
-            f.write(audio_bytes)
-            tmp = f.name
+    def transcribe(self, audio_file: str) -> Optional[str]:
+        """Transcribe audio file to text using whisper.cpp."""
         try:
-            return self.transcribe(tmp)
-        finally:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+            wav_file = 'temp_stt_input.wav'
+            subprocess.run([
+                'ffmpeg', '-i', audio_file, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wav_file
+            ], check=True, capture_output=True)
+
+            whisper_executable = os.path.join(self.whisper_dir, 'main')
+            if not os.path.exists(whisper_executable):
+                raise FileNotFoundError(f'Whisper executable not found at {whisper_executable}.')
+
+            result = subprocess.run([
+                whisper_executable,
+                '-m', os.path.join(self.whisper_dir, self.model_path),
+                '-f', wav_file,
+                '--language', 'en'
+            ], capture_output=True, text=True, check=True)
+
+            os.remove(wav_file)
+            return result.stdout.strip()
+
+        except FileNotFoundError as fnf_error:
+            print(f'STT File Error: {fnf_error}')
+            return None
+        except subprocess.CalledProcessError as cpe:
+            print(f'STT subprocess error: {cpe}\nStderr: {cpe.stderr}')
+            return None
+        except Exception as e:
+            print(f'STT Error: {e}')
+            return None
